@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { prisma } from "../lib/db.js";
+import { avisarCambioEnBandeja } from "../lib/bandeja-viva.js";
 import { avisarLead, UUID_RE } from "../lib/chat-notify.js";
 import { WEBHOOK_TOKEN, SESION_LEADS, nombreDeSesionPorId, telefonoDeLid } from "../lib/openwa.js";
 import { rateLimit } from "../auth/rate-limit.js";
@@ -53,6 +54,7 @@ chatRoutes.post("/", rateLimit({ max: 20, ventanaMs: 60_000 }), async (c) => {
     data: { sessionId: sid, sender: "visitante", text: texto },
     select: { id: true, sender: true, text: true, createdAt: true },
   });
+  avisarCambioEnBandeja();
   avisarLead(sid, nombreN, texto);
   return c.json({ sessionId: sid, mensaje: { id: msg.id, de: msg.sender, texto: msg.text, creadoAt: msg.createdAt } }, 201);
 });
@@ -210,6 +212,7 @@ chatRoutes.post("/webhook", async (c) => {
     if (sid) {
       await prisma.chatMessage.create({ data: { sessionId: sid, sender: "proveedor", text: cuerpo } });
       await prisma.chatSession.update({ where: { id: sid }, data: { lastAt: new Date() } });
+      avisarCambioEnBandeja();
     }
     return c.json({ ok: true });
   }
@@ -246,6 +249,7 @@ chatRoutes.post("/webhook", async (c) => {
     const salida = await prisma.chatMessage.create({ data: { sessionId: sesion.id, sender: "proveedor", text: contenido }, select: { id: true } });
     await guardarAdjunto(salida.id, d.media);
     await prisma.chatSession.update({ where: { id: sesion.id }, data: { lastAt: new Date() } });
+    avisarCambioEnBandeja();
     return c.json({ ok: true });
   }
 
@@ -290,5 +294,6 @@ chatRoutes.post("/webhook", async (c) => {
       ...(telefono && !sesion.phone ? { phone: telefono } : {}),
     },
   });
+  avisarCambioEnBandeja();
   return c.json({ ok: true });
 });
