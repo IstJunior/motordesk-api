@@ -69,6 +69,19 @@ const DIAS_APAGADO = 7;
  */
 const EXCLUIDOS = new Set(["74", "78", "80"]);
 
+/**
+ * Para contar entre los que se fueron, el taller tuvo que probar: registró al
+ * menos un turno o una venta, o tuvo actividad en dos días distintos. El que
+ * solo se registró (y a lo sumo abrió la caja una vez) no decidió nada: no
+ * entra a la conversión ni a «Se fueron», sale aparte como «no probaron».
+ */
+function probo(historia: Historia | undefined): boolean {
+  if (!historia) return false;
+  if (historia.size >= 2) return true;
+  for (const d of historia.values()) if ((d.get("turnos") ?? 0) + (d.get("mostrador") ?? 0) > 0) return true;
+  return false;
+}
+
 // ── Tipos de la respuesta ────────────────────────────────────────────────────
 
 export type Banda = "alta" | "media" | "baja";
@@ -129,7 +142,9 @@ export type SeFue = {
   finDePrueba: string | null;
   ultimaActividad: string | null;
   puntajeAlFinal: number;
-  estado: "vencida" | "suspendida" | "cancelada";
+  estado: "vencida" | "suspendida" | "cancelada" | "eliminado";
+  /** Día (Bogotá) en que se eliminó por inactividad; null si sigue en la base. */
+  eliminadoEl: string | null;
 };
 
 export type PrediccionCompra = {
@@ -141,7 +156,14 @@ export type PrediccionCompra = {
   /** Puntaje promedio de los que compraron después de probar (null si ninguno). */
   umbral: number | null;
   seFueron: SeFue[];
-  embudo: { enPrueba: number; compraron: number; seFueron: number; conversion: number | null };
+  embudo: {
+    enPrueba: number;
+    compraron: number;
+    seFueron: number;
+    /** Se registraron, no probaron y ya no están en prueba: fuera de la conversión. */
+    noProbaron: number;
+    conversion: number | null;
+  };
 };
 
 // ── Datos ────────────────────────────────────────────────────────────────────
@@ -158,6 +180,8 @@ type FilaTaller = {
   pagado_el: Date | null;
   miembros: number;
   sub_estado: string | null;
+  /** Solo los eliminados por inactividad: el día en que se borraron. */
+  eliminado_el?: Date;
 };
 
 type FilaEvento = { id: string; dia: string; tipo: Tipo; n: number };
@@ -177,6 +201,70 @@ async function talleres(): Promise<FilaTaller[]> {
       LEFT JOIN subscriptions s ON s.workshop_id = w.id
      WHERE w.deleted_at IS NULL
        AND COALESCE(w.email, '') NOT ILIKE '%@ejemplo.motordesk.test'`;
+}
+
+type FilaEliminado = { id: string; nombre: string; eliminado_el: Date; embudo: FotoDelEmbudo };
+
+/** La foto que `lib/inactividad/borrado.ts` del monolito guarda al borrar. */
+type FotoDelEmbudo = {
+  version: number;
+  creado: string;
+  finDePrueba: string | null;
+  estado: string;
+  activo: boolean;
+  subEstado: string | null;
+  ciudad: string | null;
+  telefono: string | null;
+  miembros: number;
+  eventos: Array<{ dia: string; tipo: Tipo; n: number }>;
+};
+
+/**
+ * Talleres eliminados por inactividad. El borrado se lleva la fila del taller y
+ * toda su actividad; lo único que queda es la constancia en `activity_log`, con
+ * la foto que el embudo necesita para seguir contándolo. Los borrados antes de
+ * que existiera la foto no traen `embudo` y no se pueden contar.
+ */
+async function eliminados(): Promise<FilaEliminado[]> {
+  return prisma.$queryRaw<FilaEliminado[]>`
+    SELECT subject_id::text AS id,
+           COALESCE(properties->>'taller', 'Taller ' || subject_id::text) AS nombre,
+           created_at AS eliminado_el,
+           properties->'embudo' AS embudo
+      FROM activity_log
+     WHERE log_name = 'control-plane'
+       AND subject_type = 'Workshop'
+       AND event = 'deleted'
+       AND description = 'Taller eliminado'
+       AND properties->'embudo' IS NOT NULL
+       AND jsonb_typeof(properties::jsonb->'embudo') = 'object'
+       AND COALESCE(properties->>'correo', '') NOT ILIKE '%@ejemplo.motordesk.test'`;
+}
+
+/** Los eliminados, como si siguieran en la base: fila del taller y sus eventos. */
+function deEliminados(filas: FilaEliminado[]): { talleres: FilaTaller[]; eventos: FilaEvento[] } {
+  const talleres: FilaTaller[] = [];
+  const eventos: FilaEvento[] = [];
+  for (const f of filas) {
+    const e = f.embudo;
+    talleres.push({
+      id: f.id,
+      nombre: f.nombre,
+      ciudad: e.ciudad,
+      telefono: e.telefono,
+      creado: new Date(e.creado),
+      fin_prueba: e.finDePrueba ? new Date(e.finDePrueba) : null,
+      estado: e.estado,
+      activo: e.activo,
+      // Nunca pagó: el borrado no toca un taller con pagos.
+      pagado_el: null,
+      miembros: e.miembros,
+      sub_estado: e.subEstado,
+      eliminado_el: f.eliminado_el,
+    });
+    for (const ev of e.eventos ?? []) eventos.push({ id: f.id, dia: ev.dia, tipo: ev.tipo, n: ev.n });
+  }
+  return { talleres, eventos };
 }
 
 /** Eventos por taller, día (Bogotá) y tipo, desde que cada taller existe. */
@@ -347,13 +435,17 @@ function sugerir(l: Lectura, diasRestantes: number | null): Candidato["sugerenci
 }
 
 export async function prediccionDeCompra(ahora = new Date()): Promise<PrediccionCompra> {
-  const [filas, evs] = await Promise.all([talleres(), eventos()]);
-  const historias = agrupar(evs);
+  const [vivos, evsVivos, borrados] = await Promise.all([talleres(), eventos(), eliminados()]);
+  const idsVivos = new Set(vivos.map((t) => t.id));
+  const deBorrados = deEliminados(borrados.filter((b) => !idsVivos.has(b.id)));
+  const filas = [...vivos, ...deBorrados.talleres];
+  const historias = agrupar([...evsVivos, ...deBorrados.eventos]);
   const hoy = diaBogota(ahora);
 
   const candidatos: Candidato[] = [];
   const referencias: Referencia[] = [];
   const seFueron: SeFue[] = [];
+  let noProbaron = 0;
 
   for (const t of filas) {
     if (EXCLUIDOS.has(t.id)) continue;
@@ -377,7 +469,7 @@ export async function prediccionDeCompra(ahora = new Date()): Promise<Prediccion
     }
 
     const enPrueba =
-      t.activo && (t.estado === "trial" || t.sub_estado === "trialing") && (fin === null || fin >= hoy);
+      !t.eliminado_el && t.activo && (t.estado === "trial" || t.sub_estado === "trialing") && (fin === null || fin >= hoy);
 
     if (enPrueba) {
       const lectura = leer(historia, hoy, t.miembros);
@@ -396,9 +488,13 @@ export async function prediccionDeCompra(ahora = new Date()): Promise<Prediccion
         lectura,
         sugerencia: sugerir(lectura, diasRestantes),
       });
+    } else if (!probo(historia)) {
+      noProbaron += 1;
     } else {
       const dias = [...(historia?.keys() ?? [])].sort();
-      const corte = fin && fin < hoy ? fin : hoy;
+      const eliminadoEl = t.eliminado_el ? diaBogota(t.eliminado_el) : null;
+      // Se lee como estaba al irse: al vencer la prueba o, si se borró antes, al borrarlo.
+      const corte = [fin, eliminadoEl, hoy].filter((d): d is string => !!d).sort()[0]!;
       seFueron.push({
         id: t.id,
         nombre: t.nombre,
@@ -406,7 +502,14 @@ export async function prediccionDeCompra(ahora = new Date()): Promise<Prediccion
         finDePrueba: fin,
         ultimaActividad: dias.at(-1) ?? null,
         puntajeAlFinal: leer(historia, corte, t.miembros).puntaje,
-        estado: !t.activo || t.estado === "suspended" ? "suspendida" : t.estado === "canceled" ? "cancelada" : "vencida",
+        estado: eliminadoEl
+          ? "eliminado"
+          : !t.activo || t.estado === "suspended"
+            ? "suspendida"
+            : t.estado === "canceled"
+              ? "cancelada"
+              : "vencida",
+        eliminadoEl,
       });
     }
   }
@@ -433,6 +536,7 @@ export async function prediccionDeCompra(ahora = new Date()): Promise<Prediccion
       enPrueba: candidatos.length,
       compraron: referencias.length,
       seFueron: seFueron.length,
+      noProbaron,
       conversion: decididos ? Math.round((referencias.length / decididos) * 100) : null,
     },
   };
