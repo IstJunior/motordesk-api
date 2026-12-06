@@ -4,7 +4,8 @@ import { prisma } from "../lib/db.js";
 import { superadminGuard } from "../auth/middleware.js";
 import { avisarCambioEnBandeja, esperarCambio } from "../lib/bandeja-viva.js";
 import { UUID_RE } from "../lib/chat-notify.js";
-import { enviarTextoAChat, openwaHabilitado, SESION_LEADS } from "../lib/openwa.js";
+import { enviarArchivoAChat, enviarTextoAChat, openwaHabilitado, SESION_LEADS } from "../lib/openwa.js";
+import { textoDelMensaje } from "./chat.js";
 
 // Bandeja del proveedor: SOLO los leads de la landing (`workshop_id IS NULL`).
 //
@@ -22,7 +23,7 @@ const SOLO_LEADS = { workshopId: null } as const;
 
 type Fila = {
   id: string; name: string | null; phone: string | null; channel: string; last_at: Date;
-  ultimo: string | null; total: number; no_leidos: number;
+  ultimo: string | null; ultimo_de: string | null; ultimo_mime: string | null; total: number; no_leidos: number;
 };
 
 // Todo en una consulta. Antes los no leídos se contaban conversación por
@@ -30,10 +31,11 @@ type Fila = {
 // refrescaba la lista.
 async function listar() {
   const filas = await prisma.$queryRaw<Fila[]>`
-    SELECT s.id::text AS id, s.name, s.phone, s.channel, s.last_at, u.text AS ultimo,
+    SELECT s.id::text AS id, s.name, s.phone, s.channel, s.last_at, u.text AS ultimo, u.sender AS ultimo_de,
+           (SELECT mime FROM chat_message_media a WHERE a.message_id = u.id) AS ultimo_mime,
            coalesce(n.total, 0)::int AS total, coalesce(n.no_leidos, 0)::int AS no_leidos
       FROM (SELECT * FROM chat_sessions WHERE workshop_id IS NULL ORDER BY last_at DESC LIMIT 100) s
-      LEFT JOIN LATERAL (SELECT text FROM chat_messages m WHERE m.session_id = s.id ORDER BY m.id DESC LIMIT 1) u ON true
+      LEFT JOIN LATERAL (SELECT id, text, sender FROM chat_messages m WHERE m.session_id = s.id ORDER BY m.id DESC LIMIT 1) u ON true
       LEFT JOIN LATERAL (
         SELECT count(*) AS total,
                count(*) FILTER (WHERE m.sender IN ('visitante', 'cliente') AND (s.seen_at IS NULL OR m.created_at > s.seen_at)) AS no_leidos
@@ -47,6 +49,10 @@ async function listar() {
     workshopId: null,
     workshopNombre: null,
     ultimo: f.ultimo,
+    /** Quién escribió el último: la lista lo muestra como «Tú: …». */
+    ultimoDe: f.ultimo_de,
+    /** El tipo del archivo del último mensaje, si traía uno: la lista pone su ícono. */
+    ultimoMime: f.ultimo_mime,
     ultimoAt: f.last_at,
     total: f.total,
     noLeidos: f.no_leidos,
@@ -141,6 +147,67 @@ inboxRoutes.post("/:sid/leido", async (c) => {
   if (!(await leadONada(sid))) return c.json({ error: "No encontrada" }, 404);
   await marcarLeida(sid);
   return c.json({ ok: true });
+});
+
+// POST /inbox/:sid/adjunto — mandar una foto o un documento (multipart:
+// `archivo` y `texto`, el pie). Solo a quien escribió por WhatsApp: el chat de la
+// landing no muestra archivos.
+//
+// Como el texto: se guarda antes de enviar (con el archivo, para que la bandeja
+// lo muestre) y, si no sale, se borra. El texto guardado es el mismo que pone el
+// webhook (`textoDelMensaje`), para reconocer el aviso de OpenWA como repetido.
+const MAX_ADJUNTO = 10 * 1024 * 1024;
+const FOTOS = new Set(["image/jpeg", "image/png", "image/webp"]);
+const DOCUMENTOS = new Set([
+  "application/pdf",
+  "application/msword",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.ms-excel",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "text/plain",
+]);
+inboxRoutes.post("/:sid/adjunto", async (c) => {
+  const sid = c.req.param("sid") ?? "";
+  if (!UUID_RE.test(sid)) return c.json({ error: "Conversación inválida" }, 400);
+  const lead = await leadONada(sid);
+  if (!lead) return c.json({ error: "No encontrada" }, 404);
+  if (lead.canal !== "whatsapp" || !lead.whatsappChatId) {
+    return c.json({ error: "Los archivos solo se pueden mandar a quien escribió por WhatsApp." }, 400);
+  }
+  if (!openwaHabilitado()) return c.json({ error: "El WhatsApp de MotorDesk no está configurado." }, 503);
+
+  const form = await c.req.parseBody().catch(() => null);
+  const archivo = form?.archivo;
+  if (!(archivo instanceof File) || archivo.size === 0) return c.json({ error: "Falta el archivo." }, 400);
+  if (archivo.size > MAX_ADJUNTO) return c.json({ error: "El archivo no puede pasar de 10 MB." }, 400);
+  const mime = archivo.type || "application/octet-stream";
+  const comoImagen = FOTOS.has(mime);
+  if (!comoImagen && !DOCUMENTOS.has(mime)) {
+    return c.json({ error: "Se pueden mandar fotos (JPG, PNG, WebP) y documentos (PDF, Word, Excel)." }, 400);
+  }
+  const pie = String(form?.texto ?? "").trim().slice(0, 2000);
+  const nombre = (archivo.name || (comoImagen ? "foto" : "documento")).slice(0, 255);
+  const bytes = Buffer.from(await archivo.arrayBuffer());
+  const texto = textoDelMensaje({ type: comoImagen ? "image" : "document" }, pie)!;
+
+  const msg = await prisma.chatMessage.create({
+    data: { sessionId: sid, sender: "proveedor", text: texto, media: { create: { mime, nombre, tamano: bytes.length, bytes: new Uint8Array(bytes) } } },
+    select: { id: true, sender: true, text: true, createdAt: true },
+  });
+  try {
+    await enviarArchivoAChat(SESION_LEADS, lead.whatsappChatId, { bytes, nombre, mime, pie, comoImagen });
+  } catch (e) {
+    console.error("bandeja: el archivo no salió por WhatsApp:", e instanceof Error ? e.message : e);
+    await prisma.chatMessage.delete({ where: { id: msg.id } }).catch(() => {});
+    avisarCambioEnBandeja();
+    return c.json({ error: "No se pudo enviar el archivo por WhatsApp. Revise que la sesión esté conectada." }, 502);
+  }
+  await prisma.chatSession.update({ where: { id: sid }, data: { lastAt: new Date(), seenAt: new Date() } });
+  avisarCambioEnBandeja();
+  return c.json(
+    { id: msg.id, de: msg.sender, texto: msg.text, creadoAt: msg.createdAt, adjunto: { mime, nombre, tamano: bytes.length } },
+    201,
+  );
 });
 
 // POST /inbox/:sid — responder (sender='proveedor').

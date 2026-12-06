@@ -93,7 +93,9 @@ const MARCAS: Record<string, string> = {
   vcard: "👤 Contacto",
 };
 
-function textoDelMensaje(d: Record<string, unknown>, texto: string): string | null {
+// También lo usa la bandeja al mandar un archivo (`inbox.ts`): lo que se guarda
+// tiene que ser igual a lo que después devuelve OpenWA como enviado.
+export function textoDelMensaje(d: Record<string, unknown>, texto: string): string | null {
   const tipo = String(d.type ?? "");
   if (tipo === "revoked") return null;
   const marca = MARCAS[tipo];
@@ -245,6 +247,23 @@ chatRoutes.post("/webhook", async (c) => {
       where: { sessionId: sesion.id, sender: "proveedor", text: contenido, createdAt: { gte: new Date(Date.now() - 10 * 60_000) } },
       select: { id: true },
     });
+    // Un archivo mandado desde la bandeja ya se guardó con su pie; si el aviso
+    // vuelve sin él, se reconoce por la marca y por llevar archivo.
+    const marca = MARCAS[String(d.type ?? "")];
+    const yaEstaElArchivo =
+      !yaEsta && marca
+        ? await prisma.chatMessage.findFirst({
+            where: {
+              sessionId: sesion.id,
+              sender: "proveedor",
+              OR: [{ text: { startsWith: `${marca}:` } }, { text: `[${marca}]` }],
+              media: { isNot: null },
+              createdAt: { gte: new Date(Date.now() - 2 * 60_000) },
+            },
+            select: { id: true },
+          })
+        : null;
+    if (yaEstaElArchivo) return c.json({ ok: true });
     if (yaEsta) return c.json({ ok: true });
     const salida = await prisma.chatMessage.create({ data: { sessionId: sesion.id, sender: "proveedor", text: contenido }, select: { id: true } });
     await guardarAdjunto(salida.id, d.media);

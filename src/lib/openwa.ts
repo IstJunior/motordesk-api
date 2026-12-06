@@ -239,6 +239,32 @@ export async function enviarTextoAChat(nombre: string, chatId: string, text: str
   await api(`/api/sessions/${id}/messages/send-text`, { method: "POST", body: { chatId, text } });
 }
 
+/**
+ * Manda una foto o un documento a un chat que ya existe, con su pie.
+ *
+ * `send-image` para fotos (salen como foto, con vista previa) y `send-document`
+ * para lo demás. Los campos son `base64`, `mimetype` y `filename` en minúscula
+ * (SendMediaMessageDto de OpenWA): con otros nombres el gateway responde 400.
+ * Es la misma llamada que usa el monolito en `lib/openwa.ts`.
+ */
+export async function enviarArchivoAChat(
+  nombre: string,
+  chatId: string,
+  archivo: { bytes: Buffer; nombre: string; mime: string; pie: string; comoImagen: boolean },
+): Promise<void> {
+  const id = await sesionId(nombre);
+  await api(`/api/sessions/${id}/messages/${archivo.comoImagen ? "send-image" : "send-document"}`, {
+    method: "POST",
+    body: {
+      chatId,
+      base64: archivo.bytes.toString("base64"),
+      filename: archivo.nombre,
+      mimetype: archivo.mime,
+      caption: archivo.pie,
+    },
+  });
+}
+
 export async function enviarTexto(nombre: string, numero: string, text: string): Promise<void> {
   const id = await sesionId(nombre);
   const chatId = `${numero.replace(/\D/g, "")}@c.us`;
