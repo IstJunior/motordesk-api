@@ -3,7 +3,8 @@ import { prisma } from "../lib/db.js";
 import { resolverAuthClaims } from "../lib/supabase.js";
 import { verificarToken as verificarSuperadminToken } from "../lib/superadmin.js";
 
-// Usuario autenticado resuelto desde el token de Supabase.
+// Usuario autenticado resuelto desde el token de Supabase o de la sesión local
+// del monolito (ver resolverAuthClaims).
 export type AuthUser = {
   id: bigint;
   email: string;
@@ -33,10 +34,10 @@ async function cargarUsuario(authUid: string, email?: string | null): Promise<Au
     },
   });
   if (!dbUser) return null;
-  await prisma.user.updateMany({
-    where: { id: dbUser.id, authId: null },
-    data: { authId: authUid },
-  });
+  // Enlaza la cuenta solo si aún no tiene una. En SQL y no con `updateMany`:
+  // Prisma lo parte en SELECT + UPDATE por id sin volver a mirar `auth_id IS
+  // NULL`, y dos peticiones a la vez podrían pisar un enlace ya hecho.
+  await prisma.$executeRaw`UPDATE users SET auth_id = ${authUid}::uuid WHERE id = ${dbUser.id} AND auth_id IS NULL`;
   const user: AuthUser = {
     id: dbUser.id,
     email: dbUser.email,
@@ -47,7 +48,7 @@ async function cargarUsuario(authUid: string, email?: string | null): Promise<Au
   return user;
 }
 
-// Exige un Bearer token de Supabase válido y carga el usuario en el contexto.
+// Exige un Bearer token válido (Supabase o sesión local) y carga el usuario.
 export async function requireAuth(c: Context, next: Next) {
   const auth = c.req.header("Authorization");
   if (!auth?.startsWith("Bearer ")) return c.json({ error: "No autenticado" }, 401);

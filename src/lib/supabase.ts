@@ -1,4 +1,14 @@
-import { createRemoteJWKSet, decodeProtectedHeader, jwtVerify, type JWTPayload, type JWTVerifyGetKey } from "jose";
+import {
+  createLocalJWKSet,
+  createRemoteJWKSet,
+  decodeJwt,
+  decodeProtectedHeader,
+  jwtVerify,
+  type JSONWebKeySet,
+  type JWTPayload,
+  type JWTVerifyGetKey,
+} from "jose";
+import { prisma } from "./db.js";
 
 // Valida el access token de Supabase localmente (sin llamada de red ni supabase-js).
 // Soporta:
@@ -47,10 +57,58 @@ async function verificar(accessToken: string): Promise<JWTPayload | null> {
   }
 }
 
-// Devuelve únicamente identidad autenticada por Supabase. Los permisos y el
+// ── Sesión local de MotorDesk (rama feat/auth-local) ─────────────────────
+// El monolito puede emitir su propio JWT (ES256, iss "motordesk") en vez del de
+// Supabase (AUTH_PROVIDER=local). Se acepta igual que el de Supabase, en los
+// dos modos, verificado contra las llaves públicas del monolito:
+//   - MONOLITO_JWKS_URL (p. ej. https://motordesk.nexcoreia.com/api/auth/jwks), o
+//   - AUTH_JWT_PUBLIC_JWKS: el JWKS en JSON, sin depender de la red.
+// Sin ninguna de las dos, un token local se rechaza y todo sigue como antes.
+const EMISOR_LOCAL = "motordesk";
+let jwksLocal: JWTVerifyGetKey | null | undefined;
+function getJwksLocal(): JWTVerifyGetKey | null {
+  if (jwksLocal !== undefined) return jwksLocal;
+  const enLinea = process.env.AUTH_JWT_PUBLIC_JWKS;
+  const url = process.env.MONOLITO_JWKS_URL;
+  if (enLinea) jwksLocal = createLocalJWKSet(JSON.parse(enLinea) as JSONWebKeySet);
+  else if (url) jwksLocal = createRemoteJWKSet(new URL(url), { cacheMaxAge: 10 * 60 * 1000 });
+  else jwksLocal = null;
+  return jwksLocal;
+}
+
+async function verificarLocal(accessToken: string): Promise<JWTPayload | null> {
+  const set = getJwksLocal();
+  if (!set) return null;
+  try {
+    const { payload } = await jwtVerify(accessToken, set, {
+      issuer: EMISOR_LOCAL,
+      audience: "authenticated",
+      algorithms: ["ES256"],
+    });
+    if (typeof payload.sid !== "string") return null;
+    // Misma regla que el monolito: un cierre de sesión o un cambio de
+    // contraseña echa al instante, no a los 15 minutos. La base es la misma.
+    const vigente = await prisma.$queryRaw<{ ok: number }[]>`
+      SELECT 1 AS ok FROM auth_sessions s JOIN auth_accounts a ON a.id = s.account_id
+       WHERE s.id = ${payload.sid}::uuid AND s.account_id::text = ${payload.sub ?? ""}
+         AND s.revoked_at IS NULL AND s.expires_at > now()
+         AND (a.banned_until IS NULL OR a.banned_until <= now())`;
+    return vigente.length ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+// Devuelve únicamente identidad autenticada (Supabase o sesión local). Los permisos y el
 // taller se resuelven después contra la base de datos; nunca desde user_metadata.
 export async function resolverAuthClaims(accessToken: string): Promise<SupabaseAuthClaims | null> {
-  const payload = await verificar(accessToken);
+  let emisor: unknown;
+  try {
+    emisor = decodeJwt(accessToken).iss; // sin verificar: solo elige el camino
+  } catch {
+    return null;
+  }
+  const payload = emisor === EMISOR_LOCAL ? await verificarLocal(accessToken) : await verificar(accessToken);
   if (!payload || payload.role !== "authenticated" || typeof payload.sub !== "string") return null;
   return {
     authUid: payload.sub,
